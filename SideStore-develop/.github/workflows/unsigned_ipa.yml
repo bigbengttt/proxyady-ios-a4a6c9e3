@@ -1,0 +1,174 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "**" ]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Build unsigned SideStore IPA
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout uploaded project
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Show project info
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PWD=$PWD"
+          echo "Repo=$GITHUB_REPOSITORY Branch=${GITHUB_REF_NAME} SHA=${GITHUB_SHA}"
+          xcodebuild -version
+          xcodebuild -showsdks
+          ls -la
+          test -d AltStore.xcodeproj
+          test -f AltStore.xcodeproj/project.pbxproj
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew update || true
+          brew install ldid xcbeautify rust cmake pkg-config automake autoconf libtool || true
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+      - name: Restore all dependencies from .gitmodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .gitmodules ]; then
+            git config --global advice.detachedHead false
+            git config --global http.version HTTP/1.1
+            while read -r key path; do
+              name="${key#submodule.}"; name="${name%.path}"
+              url="$(git config --file .gitmodules --get "submodule.${name}.url")"
+              branch="$(git config --file .gitmodules --get "submodule.${name}.branch" || true)"
+              echo "==> $name"
+              echo "    path: $path"
+              echo "    url : $url"
+              rm -rf "$path"
+              mkdir -p "$(dirname "$path")"
+              if [ -n "${branch:-}" ]; then
+                git clone --recursive --depth 1 --branch "$branch" "$url" "$path" || git clone --recursive --depth 1 "$url" "$path"
+              else
+                git clone --recursive --depth 1 "$url" "$path"
+              fi
+            done < <(git config --file .gitmodules --get-regexp '^submodule\..*\.path$' || true)
+          fi
+          echo "Dependencies after restore:"
+          find Dependencies -maxdepth 2 -mindepth 1 -type d -print | sort | head -80
+
+      - name: Patch project for no-sign build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > NoSign.xcconfig <<'EOF'
+          CODE_SIGNING_ALLOWED = NO
+          CODE_SIGNING_REQUIRED = NO
+          CODE_SIGN_IDENTITY =
+          EXPANDED_CODE_SIGN_IDENTITY =
+          AD_HOC_CODE_SIGNING_ALLOWED = YES
+          DEVELOPMENT_TEAM =
+          PROVISIONING_PROFILE_SPECIFIER =
+          PROVISIONING_PROFILE =
+          PRODUCT_BUNDLE_IDENTIFIER = com.sidestore.sidestore
+          ORG_IDENTIFIER = com.sidestore
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('AltStore.xcodeproj/project.pbxproj')
+          s=p.read_text()
+          repl={
+            'CODE_SIGN_STYLE = Automatic;':'CODE_SIGN_STYLE = Manual;',
+            'CODE_SIGN_STYLE = Manual;':'CODE_SIGN_STYLE = Manual;',
+          }
+          for a,b in repl.items(): s=s.replace(a,b)
+          import re
+          s=re.sub(r'DEVELOPMENT_TEAM = [^;]*;', 'DEVELOPMENT_TEAM = "";', s)
+          s=re.sub(r'PROVISIONING_PROFILE_SPECIFIER = [^;]*;', 'PROVISIONING_PROFILE_SPECIFIER = "";', s)
+          s=re.sub(r'CODE_SIGN_IDENTITY = [^;]*;', 'CODE_SIGN_IDENTITY = "";', s)
+          p.write_text(s)
+          PY
+          xcodebuild -list -project AltStore.xcodeproj
+
+      - name: Resolve packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project AltStore.xcodeproj \
+            -scheme SideStore \
+            -configuration Release \
+            -xcconfig NoSign.xcconfig 2>&1 | tee resolve.log
+
+      - name: Build unsigned app
+        shell: bash
+        run: |
+          set -o pipefail
+          rm -rf DerivedData build_unsigned SideStore.ipa SideStore-unsigned.ipa
+          mkdir -p build/logs
+          xcodebuild clean build \
+            -project AltStore.xcodeproj \
+            -scheme SideStore \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath DerivedData \
+            -xcconfig NoSign.xcconfig \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ORG_IDENTIFIER=com.sidestore \
+            ONLY_ACTIVE_ARCH=NO \
+            SKIP_INSTALL=NO 2>&1 | tee build/logs/xcodebuild.log
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find DerivedData/Build/Products -path '*Release-iphoneos/*.app' -type d | grep -v 'PlugIns' | head -n 1 || true)"
+          if [ -z "$APP_PATH" ]; then
+            echo "APP not found. Products:"
+            find DerivedData/Build/Products -maxdepth 5 -print || true
+            exit 1
+          fi
+          echo "APP_PATH=$APP_PATH"
+          /usr/bin/plutil -p "$APP_PATH/Info.plist" || true
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")
+          test -n "$EXEC"
+          test -f "$APP_PATH/$EXEC"
+          mkdir -p build_unsigned/Payload
+          cp -R "$APP_PATH" build_unsigned/Payload/
+          find build_unsigned/Payload -name '*.app' -maxdepth 2 -print
+          (cd build_unsigned && /usr/bin/zip -qry "$GITHUB_WORKSPACE/SideStore-unsigned.ipa" Payload)
+          test -s SideStore-unsigned.ipa
+          ls -lh SideStore-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-unsigned.ipa
+          path: SideStore-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload logs always
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/logs/xcodebuild.log
+            resolve.log
+          if-no-files-found: ignore

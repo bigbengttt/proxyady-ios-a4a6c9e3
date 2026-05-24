@@ -1,0 +1,11 @@
+PROJETO REVISADO V3
+
+Correções feitas:
+- Deixei apenas 1 workflow ativo: .github/workflows/unsigned_ipa.yml
+- Desativei os workflows antigos para não dispararem junto e darem failure.
+- Workflow agora baixa todas as dependências do .gitmodules manualmente.
+- Build sem assinatura/certificado Apple.
+- Valida CFBundleExecutable antes de empacotar a IPA.
+- Envia artifact chamado SideStore-unsigned.ipa.
+
+Se ainda falhar, baixe o artifact build-logs e mande o xcodebuild.log.
